@@ -1,12 +1,12 @@
 /**
  * Copyright 2016 Bartosz Schiller
- * <p>
+ * <p/>
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- * <p>
+ * <p/>
  * http://www.apache.org/licenses/LICENSE-2.0
- * <p>
+ * <p/>
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -15,87 +15,70 @@
  */
 package com.github.barteksc.pdfviewer;
 
-import android.content.Context;
-import android.net.Uri;
 import android.os.AsyncTask;
-import android.os.ParcelFileDescriptor;
 
-import com.github.barteksc.pdfviewer.util.FileUtils;
+import com.github.barteksc.pdfviewer.source.DocumentSource;
 import com.shockwave.pdfium.PdfDocument;
 import com.shockwave.pdfium.PdfiumCore;
+import com.shockwave.pdfium.util.Size;
 
-import java.io.File;
-import java.io.IOException;
+import java.lang.ref.WeakReference;
 
 class DecodingAsyncTask extends AsyncTask<Void, Void, Throwable> {
 
     private boolean cancelled;
 
-    private String path;
+    private WeakReference<PDFView> pdfViewReference;
 
-    private boolean isAsset;
-
-    private PDFView pdfView;
-
-    private Context context;
     private PdfiumCore pdfiumCore;
-    private PdfDocument pdfDocument;
     private String password;
+    private DocumentSource docSource;
+    private int[] userPages;
+    private PdfFile pdfFile;
 
-    public DecodingAsyncTask(String path, boolean isAsset, String password, PDFView pdfView, PdfiumCore pdfiumCore) {
+    DecodingAsyncTask(DocumentSource docSource, String password, int[] userPages, PDFView pdfView, PdfiumCore pdfiumCore) {
+        this.docSource = docSource;
+        this.userPages = userPages;
         this.cancelled = false;
-        this.pdfView = pdfView;
-        this.isAsset = isAsset;
+        this.pdfViewReference = new WeakReference<>(pdfView);
         this.password = password;
         this.pdfiumCore = pdfiumCore;
-        this.path = path;
-        context = pdfView.getContext();
     }
 
     @Override
     protected Throwable doInBackground(Void... params) {
         try {
-            if (isAsset) {
-                path = FileUtils.fileFromAsset(context, path).getAbsolutePath();
+            PDFView pdfView = pdfViewReference.get();
+            if (pdfView != null) {
+                PdfDocument pdfDocument = docSource.createDocument(pdfView.getContext(), pdfiumCore, password);
+                pdfFile = new PdfFile(pdfiumCore, pdfDocument, pdfView.getPageFitPolicy(), getViewSize(pdfView),
+                        userPages, pdfView.isSwipeVertical(), pdfView.getSpacingPx(), pdfView.isAutoSpacingEnabled(),
+                        pdfView.isFitEachPage());
+                return null;
+            } else {
+                return new NullPointerException("pdfView == null");
             }
-            pdfDocument = pdfiumCore.newDocument(getSeekableFileDescriptor(path), password);
-            return null;
+
         } catch (Throwable t) {
             return t;
         }
     }
 
-    protected ParcelFileDescriptor getSeekableFileDescriptor(String path) throws IOException {
-        ParcelFileDescriptor pfd;
-
-        File pdfCopy = new File(path);
-        if (pdfCopy.exists()) {
-            pfd = ParcelFileDescriptor.open(pdfCopy, ParcelFileDescriptor.MODE_READ_ONLY);
-            return pfd;
-        }
-
-        if (!path.contains("://")) {
-            path = String.format("file://%s", path);
-        }
-
-        Uri uri = Uri.parse(path);
-        pfd = context.getContentResolver().openFileDescriptor(uri, "r");
-
-        if (pfd == null) {
-            throw new IOException("Cannot get FileDescriptor for " + path);
-        }
-
-        return pfd;
+    private Size getViewSize(PDFView pdfView) {
+        return new Size(pdfView.getWidth(), pdfView.getHeight());
     }
 
     @Override
     protected void onPostExecute(Throwable t) {
-        if (t != null) {
-            pdfView.loadError(t);
-            return;
-        }
-        if (!cancelled) {
-            pdfView.loadComplete(pdfDocument);
+        PDFView pdfView = pdfViewReference.get();
+        if (pdfView != null) {
+            if (t != null) {
+                pdfView.loadError(t);
+                return;
+            }
+            if (!cancelled) {
+                pdfView.loadComplete(pdfFile);
+            }
         }
     }
 

@@ -1,12 +1,12 @@
 /**
  * Copyright 2016 Bartosz Schiller
- * <p>
+ * <p/>
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- * <p>
+ * <p/>
  * http://www.apache.org/licenses/LICENSE-2.0
- * <p>
+ * <p/>
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -16,131 +16,302 @@
 package com.github.barteksc.pdfviewer;
 
 import android.graphics.PointF;
+import android.graphics.RectF;
+import android.view.GestureDetector;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
+import android.view.View;
 
-import com.github.barteksc.pdfviewer.util.DragPinchListener;
+import com.github.barteksc.pdfviewer.model.LinkTapEvent;
+import com.github.barteksc.pdfviewer.scroll.ScrollHandle;
+import com.github.barteksc.pdfviewer.util.SnapEdge;
+import com.shockwave.pdfium.PdfDocument;
+import com.shockwave.pdfium.util.SizeF;
 
 import static com.github.barteksc.pdfviewer.util.Constants.Pinch.MAXIMUM_ZOOM;
 import static com.github.barteksc.pdfviewer.util.Constants.Pinch.MINIMUM_ZOOM;
-import static com.github.barteksc.pdfviewer.util.Constants.Pinch.QUICK_MOVE_THRESHOLD_DISTANCE;
-import static com.github.barteksc.pdfviewer.util.Constants.Pinch.QUICK_MOVE_THRESHOLD_TIME;
 
 /**
  * This Manager takes care of moving the PDFView,
  * set its zoom track user actions.
  */
-class DragPinchManager implements DragPinchListener.OnDragListener, DragPinchListener.OnPinchListener, DragPinchListener.OnDoubleTapListener {
+class DragPinchManager implements GestureDetector.OnGestureListener, GestureDetector.OnDoubleTapListener, ScaleGestureDetector.OnScaleGestureListener, View.OnTouchListener {
 
     private PDFView pdfView;
+    private AnimationManager animationManager;
 
-    private DragPinchListener dragPinchListener;
+    private GestureDetector gestureDetector;
+    private ScaleGestureDetector scaleGestureDetector;
 
-    private long startDragTime;
+    private boolean scrolling = false;
+    private boolean scaling = false;
+    private boolean enabled = false;
 
-    private float startDragX;
-    private float startDragY;
-
-    private boolean isSwipeEnabled;
-
-    private boolean swipeVertical;
-
-    public DragPinchManager(PDFView pdfView) {
+    DragPinchManager(PDFView pdfView, AnimationManager animationManager) {
         this.pdfView = pdfView;
-        this.isSwipeEnabled = false;
-        this.swipeVertical = pdfView.isSwipeVertical();
-        dragPinchListener = new DragPinchListener();
-        dragPinchListener.setOnDragListener(this);
-        dragPinchListener.setOnPinchListener(this);
-        dragPinchListener.setOnDoubleTapListener(this);
-        pdfView.setOnTouchListener(dragPinchListener);
+        this.animationManager = animationManager;
+        gestureDetector = new GestureDetector(pdfView.getContext(), this);
+        scaleGestureDetector = new ScaleGestureDetector(pdfView.getContext(), this);
+        pdfView.setOnTouchListener(this);
     }
 
-    public void enableDoubletap(boolean enableDoubletap) {
-        if (enableDoubletap) {
-            dragPinchListener.setOnDoubleTapListener(this);
-        } else {
-            dragPinchListener.setOnDoubleTapListener(null);
-        }
+    void enable() {
+        enabled = true;
     }
 
-    @Override
-    public void onPinch(float dr, PointF pivot) {
-        float wantedZoom = pdfView.getZoom() * dr;
-        if (wantedZoom < MINIMUM_ZOOM) {
-            dr = MINIMUM_ZOOM / pdfView.getZoom();
-        } else if (wantedZoom > MAXIMUM_ZOOM) {
-            dr = MAXIMUM_ZOOM / pdfView.getZoom();
-        }
-        pdfView.zoomCenteredRelativeTo(dr, pivot);
+    void disable() {
+        enabled = false;
+    }
+
+    void disableLongpress(){
+        gestureDetector.setIsLongpressEnabled(false);
     }
 
     @Override
-    public void startDrag(float x, float y) {
-        startDragTime = System.currentTimeMillis();
-        startDragX = x;
-        startDragY = y;
-    }
-
-    @Override
-    public void onDrag(float dx, float dy) {
-        if (isZooming() || isSwipeEnabled) {
-            pdfView.moveRelativeTo(dx, dy);
-        }
-    }
-
-    @Override
-    public void endDrag(float x, float y) {
-        if (!isZooming()) {
-            if (isSwipeEnabled) {
-                float distance;
-                if (swipeVertical)
-                    distance = y - startDragY;
-                else
-                    distance = x - startDragX;
-
-                long time = System.currentTimeMillis() - startDragTime;
-                int diff = distance > 0 ? -1 : +1;
-
-                if (isQuickMove(distance, time) || isPageChange(distance)) {
-                    pdfView.showPage(pdfView.getCurrentPage() + diff);
+    public boolean onSingleTapConfirmed(MotionEvent e) {
+        boolean onTapHandled = pdfView.callbacks.callOnTap(e);
+        boolean linkTapped = checkLinkTapped(e.getX(), e.getY());
+        if (!onTapHandled && !linkTapped) {
+            ScrollHandle ps = pdfView.getScrollHandle();
+            if (ps != null && !pdfView.documentFitsView()) {
+                if (!ps.shown()) {
+                    ps.show();
                 } else {
-                    pdfView.showPage(pdfView.getCurrentPage());
+                    ps.hide();
                 }
             }
-        } else {
-            pdfView.loadPages();
         }
+        pdfView.performClick();
+        return true;
     }
 
-    public boolean isZooming() {
-        return pdfView.isZooming();
+    private boolean checkLinkTapped(float x, float y) {
+        PdfFile pdfFile = pdfView.pdfFile;
+        if (pdfFile == null) {
+            return false;
+        }
+        float mappedX = -pdfView.getCurrentXOffset() + x;
+        float mappedY = -pdfView.getCurrentYOffset() + y;
+        int page = pdfFile.getPageAtOffset(pdfView.isSwipeVertical() ? mappedY : mappedX, pdfView.getZoom());
+        SizeF pageSize = pdfFile.getScaledPageSize(page, pdfView.getZoom());
+        int pageX, pageY;
+        if (pdfView.isSwipeVertical()) {
+            pageX = (int) pdfFile.getSecondaryPageOffset(page, pdfView.getZoom());
+            pageY = (int) pdfFile.getPageOffset(page, pdfView.getZoom());
+        } else {
+            pageY = (int) pdfFile.getSecondaryPageOffset(page, pdfView.getZoom());
+            pageX = (int) pdfFile.getPageOffset(page, pdfView.getZoom());
+        }
+        for (PdfDocument.Link link : pdfFile.getPageLinks(page)) {
+            RectF mapped = pdfFile.mapRectToDevice(page, pageX, pageY, (int) pageSize.getWidth(),
+                    (int) pageSize.getHeight(), link.getBounds());
+            mapped.sort();
+            if (mapped.contains(mappedX, mappedY)) {
+                pdfView.callbacks.callLinkHandler(new LinkTapEvent(x, y, mappedX, mappedY, mapped, link));
+                return true;
+            }
+        }
+        return false;
     }
 
-    private boolean isPageChange(float distance) {
-        return Math.abs(distance) > Math.abs(pdfView.toCurrentScale(pdfView.getOptimalPageWidth()) / 2);
-    }
+    private void startPageFling(MotionEvent downEvent, MotionEvent ev, float velocityX, float velocityY) {
+        if (!checkDoPageFling(velocityX, velocityY)) {
+            return;
+        }
 
-    private boolean isQuickMove(float dx, long dt) {
-        return Math.abs(dx) >= QUICK_MOVE_THRESHOLD_DISTANCE && //
-                dt <= QUICK_MOVE_THRESHOLD_TIME;
-    }
+        int direction;
+        if (pdfView.isSwipeVertical()) {
+            direction = velocityY > 0 ? -1 : 1;
+        } else {
+            direction = velocityX > 0 ? -1 : 1;
+        }
+        // get the focused page during the down event to ensure only a single page is changed
+        float delta = pdfView.isSwipeVertical() ? ev.getY() - downEvent.getY() : ev.getX() - downEvent.getX();
+        float offsetX = pdfView.getCurrentXOffset() - delta * pdfView.getZoom();
+        float offsetY = pdfView.getCurrentYOffset() - delta * pdfView.getZoom();
+        int startingPage = pdfView.findFocusPage(offsetX, offsetY);
+        int targetPage = Math.max(0, Math.min(pdfView.getPageCount() - 1, startingPage + direction));
 
-    public void setSwipeEnabled(boolean isSwipeEnabled) {
-        this.isSwipeEnabled = isSwipeEnabled;
+        SnapEdge edge = pdfView.findSnapEdge(targetPage);
+        float offset = pdfView.snapOffsetForPage(targetPage, edge);
+        animationManager.startPageFlingAnimation(-offset);
     }
 
     @Override
-    public void onDoubleTap(float x, float y) {
+    public boolean onDoubleTap(MotionEvent e) {
+        if (!pdfView.isDoubletapEnabled()) {
+            return false;
+        }
+
         if (pdfView.getZoom() < pdfView.getMidZoom()) {
-            pdfView.zoomWithAnimation(pdfView.getMidZoom());
+            pdfView.zoomWithAnimation(e.getX(), e.getY(), pdfView.getMidZoom());
         } else if (pdfView.getZoom() < pdfView.getMaxZoom()) {
-            pdfView.zoomWithAnimation(pdfView.getMaxZoom());
+            pdfView.zoomWithAnimation(e.getX(), e.getY(), pdfView.getMaxZoom());
         } else {
             pdfView.resetZoomWithAnimation();
         }
+        return true;
     }
 
-    public void setSwipeVertical(boolean swipeVertical) {
-        this.swipeVertical = swipeVertical;
+    @Override
+    public boolean onDoubleTapEvent(MotionEvent e) {
+        return false;
     }
 
+    @Override
+    public boolean onDown(MotionEvent e) {
+        animationManager.stopFling();
+        return true;
+    }
+
+    @Override
+    public void onShowPress(MotionEvent e) {
+
+    }
+
+    @Override
+    public boolean onSingleTapUp(MotionEvent e) {
+        return false;
+    }
+
+    @Override
+    public boolean onScroll(MotionEvent e1, MotionEvent e2, float distanceX, float distanceY) {
+        scrolling = true;
+        if (pdfView.isZooming() || pdfView.isSwipeEnabled()) {
+            pdfView.moveRelativeTo(-distanceX, -distanceY);
+        }
+        if (!scaling || pdfView.doRenderDuringScale()) {
+            pdfView.loadPageByOffset();
+        }
+        return true;
+    }
+
+    private void onScrollEnd(MotionEvent event) {
+        pdfView.loadPages();
+        hideHandle();
+        if (!animationManager.isFlinging()) {
+            pdfView.performPageSnap();
+        }
+    }
+
+    @Override
+    public void onLongPress(MotionEvent e) {
+        pdfView.callbacks.callOnLongPress(e);
+    }
+
+    @Override
+    public boolean onFling(MotionEvent e1, MotionEvent e2, float velocityX, float velocityY) {
+        if (!pdfView.isSwipeEnabled()) {
+            return false;
+        }
+        if (pdfView.isPageFlingEnabled()) {
+            if (pdfView.pageFillsScreen()) {
+                onBoundedFling(velocityX, velocityY);
+            } else {
+                startPageFling(e1, e2, velocityX, velocityY);
+            }
+            return true;
+        }
+
+        int xOffset = (int) pdfView.getCurrentXOffset();
+        int yOffset = (int) pdfView.getCurrentYOffset();
+
+        float minX, minY;
+        PdfFile pdfFile = pdfView.pdfFile;
+        if (pdfView.isSwipeVertical()) {
+            minX = -(pdfView.toCurrentScale(pdfFile.getMaxPageWidth()) - pdfView.getWidth());
+            minY = -(pdfFile.getDocLen(pdfView.getZoom()) - pdfView.getHeight());
+        } else {
+            minX = -(pdfFile.getDocLen(pdfView.getZoom()) - pdfView.getWidth());
+            minY = -(pdfView.toCurrentScale(pdfFile.getMaxPageHeight()) - pdfView.getHeight());
+        }
+
+        animationManager.startFlingAnimation(xOffset, yOffset, (int) (velocityX), (int) (velocityY),
+                (int) minX, 0, (int) minY, 0);
+        return true;
+    }
+
+    private void onBoundedFling(float velocityX, float velocityY) {
+        int xOffset = (int) pdfView.getCurrentXOffset();
+        int yOffset = (int) pdfView.getCurrentYOffset();
+
+        PdfFile pdfFile = pdfView.pdfFile;
+
+        float pageStart = -pdfFile.getPageOffset(pdfView.getCurrentPage(), pdfView.getZoom());
+        float pageEnd = pageStart - pdfFile.getPageLength(pdfView.getCurrentPage(), pdfView.getZoom());
+        float minX, minY, maxX, maxY;
+        if (pdfView.isSwipeVertical()) {
+            minX = -(pdfView.toCurrentScale(pdfFile.getMaxPageWidth()) - pdfView.getWidth());
+            minY = pageEnd + pdfView.getHeight();
+            maxX = 0;
+            maxY = pageStart;
+        } else {
+            minX = pageEnd + pdfView.getWidth();
+            minY = -(pdfView.toCurrentScale(pdfFile.getMaxPageHeight()) - pdfView.getHeight());
+            maxX = pageStart;
+            maxY = 0;
+        }
+
+        animationManager.startFlingAnimation(xOffset, yOffset, (int) (velocityX), (int) (velocityY),
+                (int) minX, (int) maxX, (int) minY, (int) maxY);
+    }
+
+    @Override
+    public boolean onScale(ScaleGestureDetector detector) {
+        float dr = detector.getScaleFactor();
+        float wantedZoom = pdfView.getZoom() * dr;
+        float minZoom = Math.min(MINIMUM_ZOOM, pdfView.getMinZoom());
+        float maxZoom = Math.min(MAXIMUM_ZOOM, pdfView.getMaxZoom());
+        if (wantedZoom < minZoom) {
+            dr = minZoom / pdfView.getZoom();
+        } else if (wantedZoom > maxZoom) {
+            dr = maxZoom / pdfView.getZoom();
+        }
+        pdfView.zoomCenteredRelativeTo(dr, new PointF(detector.getFocusX(), detector.getFocusY()));
+        return true;
+    }
+
+    @Override
+    public boolean onScaleBegin(ScaleGestureDetector detector) {
+        scaling = true;
+        return true;
+    }
+
+    @Override
+    public void onScaleEnd(ScaleGestureDetector detector) {
+        pdfView.loadPages();
+        hideHandle();
+        scaling = false;
+    }
+
+    @Override
+    public boolean onTouch(View v, MotionEvent event) {
+        if (!enabled) {
+            return false;
+        }
+
+        boolean retVal = scaleGestureDetector.onTouchEvent(event);
+        retVal = gestureDetector.onTouchEvent(event) || retVal;
+
+        if (event.getAction() == MotionEvent.ACTION_UP) {
+            if (scrolling) {
+                scrolling = false;
+                onScrollEnd(event);
+            }
+        }
+        return retVal;
+    }
+
+    private void hideHandle() {
+        ScrollHandle scrollHandle = pdfView.getScrollHandle();
+        if (scrollHandle != null && scrollHandle.shown()) {
+            scrollHandle.hideDelayed();
+        }
+    }
+
+    private boolean checkDoPageFling(float velocityX, float velocityY) {
+        float absX = Math.abs(velocityX);
+        float absY = Math.abs(velocityY);
+        return pdfView.isSwipeVertical() ? absY > absX : absX > absY;
+    }
 }
